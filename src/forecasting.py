@@ -23,9 +23,22 @@ from sklearn.metrics import (
 from sklearn.preprocessing import MinMaxScaler
 
 
-FEATURES = ("Open", "High", "Low", "Close", "Volume")
+BASE_FEATURES = ("Open", "High", "Low", "Close", "Volume")
+TECHNICAL_FEATURES = ("Return", "SMA_5", "SMA_20", "RSI_14", "Volatility_10")
+FEATURE_SETS = {
+    "ohlcv": BASE_FEATURES,
+    "return": BASE_FEATURES + ("Return",),
+    "sma5": BASE_FEATURES + ("SMA_5",),
+    "sma20": BASE_FEATURES + ("SMA_20",),
+    "rsi14": BASE_FEATURES + ("RSI_14",),
+    "volatility10": BASE_FEATURES + ("Volatility_10",),
+    "technical": BASE_FEATURES + TECHNICAL_FEATURES,
+}
+# Keep FEATURES as an alias for the original baseline code and public API.
+FEATURES = BASE_FEATURES
 TARGET = "Close"
-SUPPORTED_MODELS = ("lstm", "gru")
+SUPPORTED_MODELS = ("lstm", "gru", "cnn_lstm", "lstm_cnn")
+SUPPORTED_FEATURE_SETS = tuple(FEATURE_SETS)
 
 
 @dataclass(frozen=True)
@@ -41,6 +54,8 @@ class ExperimentConfig:
     learning_rate: float = 0.001
     validation_fraction: float = 0.15
     early_stopping_patience: int = 10
+    feature_set: str = "ohlcv"
+    cnn_kernel_size: int = 3
     seed: int = 67
 
 
@@ -60,7 +75,7 @@ def load_price_data(path: str | Path) -> pd.DataFrame:
         raise FileNotFoundError(f"Dataset not found: {data_path}")
 
     frame = pd.read_csv(data_path)
-    required_columns = {"Date", *FEATURES}
+    required_columns = {"Date", *BASE_FEATURES}
     missing = required_columns.difference(frame.columns)
     if missing:
         raise ValueError(f"Dataset is missing required columns: {sorted(missing)}")
@@ -68,12 +83,61 @@ def load_price_data(path: str | Path) -> pd.DataFrame:
     frame = frame.copy()
     frame["Date"] = pd.to_datetime(frame["Date"])
     frame = frame.sort_values("Date").reset_index(drop=True)
-    frame[list(FEATURES)] = frame[list(FEATURES)].apply(pd.to_numeric)
+    frame[list(BASE_FEATURES)] = frame[list(BASE_FEATURES)].apply(pd.to_numeric)
 
-    if frame[list(FEATURES)].isna().any().any():
+    if frame[list(BASE_FEATURES)].isna().any().any():
         raise ValueError("Dataset contains missing values in the OHLCV columns")
 
+    # Every indicator is trailing-only: it uses the current row and earlier
+    # rows, so it does not introduce future information into a sequence.
+    returns = frame[TARGET].pct_change()
+    frame["Return"] = returns
+    frame["SMA_5"] = frame[TARGET].rolling(5).mean()
+    frame["SMA_20"] = frame[TARGET].rolling(20).mean()
+
+    change = frame[TARGET].diff()
+    gains = change.clip(lower=0)
+    losses = -change.clip(upper=0)
+    average_gain = gains.rolling(14).mean()
+    average_loss = losses.rolling(14).mean()
+    rsi = pd.Series(np.nan, index=frame.index, dtype=float)
+    valid = average_gain.notna() & average_loss.notna()
+    nonzero_loss = valid & average_loss.gt(0)
+    rsi.loc[nonzero_loss] = 100 - (
+        100 / (1 + average_gain.loc[nonzero_loss] / average_loss.loc[nonzero_loss])
+    )
+    rsi.loc[valid & average_loss.eq(0) & average_gain.gt(0)] = 100
+    rsi.loc[valid & average_loss.eq(0) & average_gain.eq(0)] = 50
+    frame["RSI_14"] = rsi
+    frame["Volatility_10"] = returns.rolling(10).std()
+
     return frame
+
+
+def get_feature_columns(feature_set: str) -> tuple[str, ...]:
+    """Return the columns used by a named experiment feature set."""
+
+    normalized_name = feature_set.lower()
+    try:
+        return FEATURE_SETS[normalized_name]
+    except KeyError as error:
+        choices = ", ".join(SUPPORTED_FEATURE_SETS)
+        raise ValueError(f"Unsupported feature set '{feature_set}'. Choose from {choices}.") from error
+
+
+def prepare_feature_frame(frame: pd.DataFrame, feature_set: str) -> pd.DataFrame:
+    """Select a feature set and remove only indicator warm-up rows."""
+
+    columns = get_feature_columns(feature_set)
+    prepared = frame.copy()
+    missing = set(columns).difference(prepared.columns)
+    if missing:
+        raise ValueError(f"Dataset is missing feature columns: {sorted(missing)}")
+
+    prepared = prepared.dropna(subset=list(columns)).reset_index(drop=True)
+    if prepared.empty:
+        raise ValueError("No rows remain after preparing the requested feature set")
+    return prepared
 
 
 def create_train_sequences(
@@ -154,24 +218,54 @@ def build_model(
     n_features: int,
     forecast_days: int,
     learning_rate: float,
+    cnn_kernel_size: int = 3,
 ) -> tf.keras.Model:
     """Build an architecture with the same output contract for each model."""
 
     normalized_name = model_name.lower()
-    recurrent_layer = {
-        "lstm": tf.keras.layers.LSTM,
-        "gru": tf.keras.layers.GRU,
-    }.get(normalized_name)
-    if recurrent_layer is None:
+    recurrent_layer = {"lstm": tf.keras.layers.LSTM, "gru": tf.keras.layers.GRU}.get(
+        normalized_name
+    )
+    if normalized_name not in SUPPORTED_MODELS:
         raise ValueError(f"Unsupported model '{model_name}'. Choose from {SUPPORTED_MODELS}.")
 
-    model = tf.keras.Sequential(
-        [
+    if normalized_name == "cnn_lstm":
+        layers = [
+            tf.keras.layers.Input(shape=(input_days, n_features)),
+            tf.keras.layers.Conv1D(
+                filters=32,
+                kernel_size=cnn_kernel_size,
+                padding="causal",
+                activation="relu",
+            ),
+            tf.keras.layers.LSTM(64),
+            tf.keras.layers.Dense(32, activation="relu"),
+            tf.keras.layers.Dense(forecast_days),
+        ]
+    elif normalized_name == "lstm_cnn":
+        layers = [
+            tf.keras.layers.Input(shape=(input_days, n_features)),
+            tf.keras.layers.LSTM(64, return_sequences=True),
+            tf.keras.layers.Conv1D(
+                filters=32,
+                kernel_size=cnn_kernel_size,
+                padding="causal",
+                activation="relu",
+            ),
+            tf.keras.layers.GlobalAveragePooling1D(),
+            tf.keras.layers.Dense(32, activation="relu"),
+            tf.keras.layers.Dense(forecast_days),
+        ]
+    else:
+        layers = [
             tf.keras.layers.Input(shape=(input_days, n_features)),
             recurrent_layer(64),
             tf.keras.layers.Dense(32, activation="relu"),
             tf.keras.layers.Dense(forecast_days),
-        ],
+        ]
+
+    model = tf.keras.Sequential(
+        layers,
         name=f"{normalized_name}_forecaster",
     )
     model.compile(
@@ -185,6 +279,8 @@ def _calculate_metrics(
     actual: np.ndarray,
     predicted: np.ndarray,
     model_name: str,
+    feature_set: str,
+    cnn_kernel_size: int,
     fold: int,
     horizon: int,
 ) -> dict[str, float | int | str]:
@@ -192,6 +288,8 @@ def _calculate_metrics(
 
     return {
         "model": model_name.upper(),
+        "feature_set": feature_set,
+        "cnn_kernel_size": cnn_kernel_size,
         "fold": fold,
         "horizon": f"t+{horizon}",
         "MAE": mean_absolute_error(actual, predicted),
@@ -213,6 +311,10 @@ def run_experiment(
     if unknown_models:
         raise ValueError(f"Unsupported models: {sorted(unknown_models)}")
 
+    feature_set = config.feature_set.lower()
+    feature_columns = get_feature_columns(feature_set)
+    working_frame = prepare_feature_frame(frame, feature_set)
+
     all_metrics: list[dict[str, float | int | str]] = []
     all_predictions: list[dict[str, float | int | str | pd.Timestamp]] = []
 
@@ -221,17 +323,17 @@ def run_experiment(
         print(f"\n===== {model_label} =====")
 
         for fold, train_end, test_start, test_end in create_walk_forward_splits(
-            len(frame), config.n_folds, config.initial_train_fraction
+            len(working_frame), config.n_folds, config.initial_train_fraction
         ):
-            train_frame = frame.iloc[:train_end].copy()
-            test_frame = frame.iloc[test_start:test_end].copy()
+            train_frame = working_frame.iloc[:train_end].copy()
+            test_frame = working_frame.iloc[test_start:test_end].copy()
 
             feature_scaler = MinMaxScaler()
             target_scaler = MinMaxScaler()
-            feature_scaler.fit(train_frame[list(FEATURES)])
+            feature_scaler.fit(train_frame[list(feature_columns)])
             target_scaler.fit(train_frame[[TARGET]])
 
-            train_features = feature_scaler.transform(train_frame[list(FEATURES)])
+            train_features = feature_scaler.transform(train_frame[list(feature_columns)])
             train_target = target_scaler.transform(train_frame[[TARGET]])
             x_train, y_train = create_train_sequences(
                 train_features,
@@ -241,8 +343,8 @@ def run_experiment(
             )
 
             context_start = test_start - config.input_days
-            context_frame = frame.iloc[context_start:test_end].copy()
-            context_features = feature_scaler.transform(context_frame[list(FEATURES)])
+            context_frame = working_frame.iloc[context_start:test_end].copy()
+            context_features = feature_scaler.transform(context_frame[list(feature_columns)])
             context_target = target_scaler.transform(context_frame[[TARGET]])
             x_test, y_test = create_test_sequences(
                 context_features,
@@ -257,9 +359,10 @@ def run_experiment(
             model = build_model(
                 model_name,
                 config.input_days,
-                len(FEATURES),
+                len(feature_columns),
                 config.forecast_days,
                 config.learning_rate,
+                config.cnn_kernel_size,
             )
 
             if verbose > 1 and fold == 1:
@@ -295,9 +398,10 @@ def run_experiment(
             model = build_model(
                 model_name,
                 config.input_days,
-                len(FEATURES),
+                len(feature_columns),
                 config.forecast_days,
                 config.learning_rate,
+                config.cnn_kernel_size,
             )
             model.fit(
                 x_train,
@@ -325,6 +429,8 @@ def run_experiment(
                         actual[:, horizon_index],
                         predicted[:, horizon_index],
                         model_name,
+                        feature_set,
+                        config.cnn_kernel_size,
                         fold,
                         horizon,
                     )
@@ -336,6 +442,8 @@ def run_experiment(
                 ]
                 row: dict[str, float | int | str | pd.Timestamp] = {
                     "model": model_label,
+                    "feature_set": feature_set,
+                    "cnn_kernel_size": config.cnn_kernel_size,
                     "fold": fold,
                     "prediction_origin": prediction_origin,
                 }
@@ -352,7 +460,7 @@ def run_experiment(
         ordered=True,
     )
     mean_metrics_df = (
-        metrics_df.groupby(["model", "horizon"], observed=True)[
+        metrics_df.groupby(["feature_set", "model", "horizon"], observed=True)[
             ["MAE", "RMSE", "MAPE", "R2"]
         ]
         .mean()

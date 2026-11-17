@@ -1,6 +1,6 @@
 # Improving Deep Learning Methods for Stock Price Forecasting
 
-This project compares recurrent neural-network architectures for multi-step stock-price forecasting. The first experiment reproduces the CS435 LSTM baseline and evaluates a GRU under the same conditions.
+This project compares deep-learning architectures and feature sets for multi-step stock-price forecasting. The first experiment reproduces the CS435 LSTM baseline and evaluates a GRU under the same conditions. The second experiment adds a CNN-LSTM and trailing technical indicators.
 
 ## Experiment 1: LSTM vs. GRU
 
@@ -13,6 +13,63 @@ This project compares recurrent neural-network architectures for multi-step stoc
 - Training: up to 100 epochs with validation-based early stopping, batch size 32, Adam learning rate 0.001
 
 Both architectures use 64 recurrent units, a 32-unit ReLU layer, and an output layer matching the forecast horizon. This keeps the comparison focused on the recurrent architecture.
+
+## Experiment 2: CNN-LSTM and technical features
+
+- Additional architectures: causal 1D convolution followed by an LSTM, and an LSTM with sequence output followed by a causal 1D convolution
+- Additional features: daily return, 5-day SMA, 20-day SMA, 14-day RSI, and 10-day rolling volatility
+- All indicators are trailing-only and are scaled inside each training fold
+- The same walk-forward folds, forecast horizon, and regression metrics are used for comparison
+
+Run the OHLCV architecture comparison:
+
+```powershell
+python run_experiments.py --models lstm gru cnn_lstm --feature-set ohlcv --output-dir results/video2_ohlcv
+```
+
+Run the technical-feature GRU comparison:
+
+```powershell
+python run_experiments.py --models gru --feature-set technical --output-dir results/video2_technical
+```
+
+Generate plots for either experiment folder, then combine the summaries:
+
+```powershell
+python plot_results.py --results-dir results/video2_ohlcv
+python plot_results.py --results-dir results/video2_technical
+python summarize_video2.py results/video2_ohlcv results/video2_technical
+```
+
+For a one-feature-at-a-time ablation study, use `return`, `sma5`, `sma20`,
+`rsi14`, or `volatility10` as the feature set. Each option adds only that
+indicator to the original OHLCV inputs.
+
+For CNN-LSTM kernel-size comparisons, use `--cnn-kernel-size 3`, `5`, or `10`.
+
+## Multi-stock evaluation
+
+The batch runner scans `data/` for CSVs with daily `Date`, `Open`, `High`,
+`Low`, `Close`, and `Volume` columns. It skips unrelated fundamentals files,
+then evaluates every compatible stock with the same pipeline:
+
+```powershell
+python run_multi_stock.py --models lstm gru cnn_lstm --output-dir results/multi_stock
+python plot_multi_stock.py --results-dir results/multi_stock
+```
+
+The scatter plot compares each model's average R² across forecast horizons for
+each stock. The data files must contain daily price history; annual fundamentals
+tables such as `ticker,fiscal_year,...` are not valid inputs for this experiment.
+
+For strict cross-stock generalization, use leave-one-stock-out evaluation. The
+held-out stock is excluded from model fitting and scaling, then tested on its
+later time block:
+
+```powershell
+python run_leave_one_stock_out.py --models lstm gru cnn_lstm lstm_cnn
+python plot_loso_results.py
+```
 
 ## Running the project
 

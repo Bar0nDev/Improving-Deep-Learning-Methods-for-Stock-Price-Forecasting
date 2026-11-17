@@ -5,7 +5,14 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from src.forecasting import ExperimentConfig, load_price_data, run_experiment, save_results
+from src.forecasting import (
+    ExperimentConfig,
+    SUPPORTED_FEATURE_SETS,
+    SUPPORTED_MODELS,
+    load_price_data,
+    run_experiment,
+    save_results,
+)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -28,9 +35,28 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--models",
         nargs="+",
-        choices=("lstm", "gru"),
+        choices=SUPPORTED_MODELS,
         default=["lstm", "gru"],
         help="Architectures to compare",
+    )
+    parser.add_argument(
+        "--feature-set",
+        choices=SUPPORTED_FEATURE_SETS,
+        default="ohlcv",
+        help="Input feature set: original OHLCV or OHLCV plus technical indicators",
+    )
+    parser.add_argument(
+        "--cnn-kernel-size",
+        type=int,
+        choices=(3, 5, 10),
+        default=3,
+        help="Temporal kernel width used by CNN-LSTM and LSTM-CNN models",
+    )
+    parser.add_argument(
+        "--n-folds",
+        type=int,
+        default=5,
+        help="Number of expanding walk-forward test folds",
     )
     parser.add_argument("--epochs", type=int, default=100)
     parser.add_argument(
@@ -69,15 +95,20 @@ def main() -> None:
         raise ValueError("--forecast-days must be at least 1")
     if args.patience < 0:
         raise ValueError("--patience cannot be negative")
+    if args.n_folds < 1:
+        raise ValueError("--n-folds must be at least 1")
     if not 0 < args.validation_fraction < 1:
         raise ValueError("--validation-fraction must be between 0 and 1")
 
     config = ExperimentConfig(
         input_days=args.input_days,
+        n_folds=args.n_folds,
         epochs=args.epochs,
         forecast_days=args.forecast_days,
         validation_fraction=args.validation_fraction,
         early_stopping_patience=args.patience,
+        feature_set=args.feature_set,
+        cnn_kernel_size=args.cnn_kernel_size,
     )
     frame = load_price_data(args.data)
 
@@ -86,6 +117,7 @@ def main() -> None:
     print(
         "Configuration: "
         f"input={config.input_days} days, horizon={config.forecast_days} days, "
+        f"features={config.feature_set}, cnn_kernel={config.cnn_kernel_size}, "
         f"folds={config.n_folds}, max_epochs={config.epochs}, "
         f"early_stopping_patience={config.early_stopping_patience}"
     )
